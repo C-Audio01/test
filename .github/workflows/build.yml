@@ -4,7 +4,6 @@ on:
   push:
     paths:
       - "Source.zip"
-      - ".github/workflows/build.yml"
   workflow_dispatch:
     inputs:
       project_root:
@@ -79,8 +78,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
       - name: Check Source.zip existence
         id: check_source
@@ -533,7 +530,7 @@ jobs:
                   k, v = s.split("=", 1)
                   props[k.strip()] = v.strip()
 
-          has_gradlew = all((project_root / p).is_file() for p in ("gradlew", "gradle/wrapper/gradle-wrapper.jar", "gradle/wrapper/gradle-wrapper.properties"))
+          has_gradlew = (project_root / "gradlew").is_file()
           wrapper_text = read_text(project_root / "gradle" / "wrapper" / "gradle-wrapper.properties")
           m_gw = re.search(r"distributionUrl\s*=.*gradle-([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.]+)?)-(?:bin|all)\.zip", wrapper_text)
           gradle_version = m_gw.group(1) if m_gw else ""
@@ -654,7 +651,7 @@ jobs:
 
       - name: Set up JDK
         if: steps.check_source.outputs.has_source == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ steps.analyze.outputs.jdk_version || '17' }}
@@ -861,7 +858,8 @@ jobs:
       contents: write
 
     steps:
-      - name: Verify signing secrets are configured
+      - name: Check signing secrets availability
+        id: secrets_check
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -875,10 +873,10 @@ jobs:
           [[ -z "$ANDROID_KEY_ALIAS" ]] && MISSING+=("ANDROID_KEY_ALIAS")
           [[ -z "$ANDROID_KEY_PASSWORD" ]] && MISSING+=("ANDROID_KEY_PASSWORD")
           if (( ${#MISSING[@]} > 0 )); then
-            echo "::error::署名鍵用 GitHub Secrets が未登録です: ${MISSING[*]}"
-            echo "Settings -> Secrets and variables -> Actions に上記4つを登録してください。" >&2
-            echo "同一の署名鍵が未登録の場合、既存アプリへの上書き更新インストールはできません（アンインストールが必要になります）。" >&2
-            exit 1
+            echo "has_secrets=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::署名鍵用 GitHub Secrets が未登録のため、Gradle生成のデバッグ署名APKをそのまま検証・公開します。次回以降に別の一時署名鍵でビルドされると、端末ではアンインストール後の再インストールが必要になります。"
+          else
+            echo "has_secrets=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Download built APKs
@@ -887,8 +885,9 @@ jobs:
           name: ${{ needs.build.outputs.artifact_name }}
           path: ${{ runner.temp }}/sign-work/in
 
-      - name: Decode keystore, sign and verify APKs
+      - name: Sign (if Secrets set) and verify APKs
         env:
+          HAS_SECRETS: ${{ steps.secrets_check.outputs.has_secrets }}
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -910,10 +909,6 @@ jobs:
           : > "$SIGN_LOG"
           : > "$SUMS_FILE"
 
-          KEYSTORE_PATH="${RUNNER_TEMP}/release-signing.jks"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_PATH"
-          chmod 600 "$KEYSTORE_PATH"
-
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT/build-tools" ]]; then
             echo "[sign][ERROR] Android SDK build-tools not found under ANDROID_HOME=${SDK_ROOT}." | tee -a "$SIGN_LOG" >&2
@@ -928,40 +923,52 @@ jobs:
             echo "[sign][ERROR] apksigner not found: $APKSIGNER" | tee -a "$SIGN_LOG" >&2
             exit 1
           fi
-          echo "[sign] Using build-tools: $LATEST_BT" | tee -a "$SIGN_LOG"
+          echo "[sign] Using build-tools: $LATEST_BT (HAS_SECRETS=$HAS_SECRETS)" | tee -a "$SIGN_LOG"
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/release-signing.jks"
+          if [[ "$HAS_SECRETS" == "true" ]]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+          fi
 
           SIGNED_COUNT=0
           METADATA_ROWS=""
           while IFS= read -r -d '' src_apk; do
             base_name="$(basename "$src_apk")"
-            out_name="${base_name/-unsigned.apk/-signed.apk}"
-            [[ "$out_name" == "$base_name" && "$out_name" != *"-signed.apk" ]] && out_name="${base_name%.apk}-signed.apk"
-            signed_apk="$OUT_DIR/$out_name"
-            aligned_apk="$(mktemp "${RUNNER_TEMP}/aligned-XXXXXX.apk")"
+            if [[ "$HAS_SECRETS" == "true" ]]; then
+              out_name="${base_name/-unsigned.apk/-signed.apk}"
+              [[ "$out_name" == "$base_name" && "$out_name" != *"-signed.apk" ]] && out_name="${base_name%.apk}-signed.apk"
+              signed_apk="$OUT_DIR/$out_name"
+              aligned_apk="$(mktemp "${RUNNER_TEMP}/aligned-XXXXXX.apk")"
 
-            if [[ -x "$ZIPALIGN" ]]; then
-              if "$ZIPALIGN" -c 4 "$src_apk" >/dev/null 2>&1; then
-                cp -f "$src_apk" "$aligned_apk"
+              if [[ -x "$ZIPALIGN" ]]; then
+                if "$ZIPALIGN" -c 4 "$src_apk" >/dev/null 2>&1; then
+                  cp -f "$src_apk" "$aligned_apk"
+                else
+                  "$ZIPALIGN" -f 4 "$src_apk" "$aligned_apk" >>"$SIGN_LOG" 2>&1
+                fi
               else
-                "$ZIPALIGN" -f 4 "$src_apk" "$aligned_apk" >>"$SIGN_LOG" 2>&1
+                cp -f "$src_apk" "$aligned_apk"
               fi
-            else
-              cp -f "$src_apk" "$aligned_apk"
-            fi
 
-            if ! KS_PASS="$KEYSTORE_PASSWORD" KEY_PASS="$KEY_PASSWORD" \
-              "$APKSIGNER" sign \
-              --ks "$KEYSTORE_PATH" \
-              --ks-key-alias "$KEY_ALIAS" \
-              --ks-pass env:KS_PASS \
-              --key-pass env:KEY_PASS \
-              --out "$signed_apk" \
-              "$aligned_apk" >>"$SIGN_LOG" 2>&1; then
+              if ! KS_PASS="$KEYSTORE_PASSWORD" KEY_PASS="$KEY_PASSWORD" \
+                "$APKSIGNER" sign \
+                --ks "$KEYSTORE_PATH" \
+                --ks-key-alias "$KEY_ALIAS" \
+                --ks-pass env:KS_PASS \
+                --key-pass env:KEY_PASS \
+                --out "$signed_apk" \
+                "$aligned_apk" >>"$SIGN_LOG" 2>&1; then
+                rm -f "$aligned_apk"
+                echo "[sign][ERROR] apksigner sign failed for $base_name." | tee -a "$SIGN_LOG" >&2
+                exit 1
+              fi
               rm -f "$aligned_apk"
-              echo "[sign][ERROR] apksigner sign failed for $base_name." | tee -a "$SIGN_LOG" >&2
-              exit 1
+            else
+              out_name="$base_name"
+              signed_apk="$OUT_DIR/$out_name"
+              cp -f "$src_apk" "$signed_apk"
             fi
-            rm -f "$aligned_apk"
 
             if ! "$APKSIGNER" verify --verbose --print-certs "$signed_apk" >>"$SIGN_LOG" 2>&1; then
               echo "[sign][ERROR] Signature verification FAILED for $out_name." | tee -a "$SIGN_LOG" >&2
@@ -987,8 +994,13 @@ jobs:
           done < <(find "$IN_DIR" -type f -name "*.apk" -print0 | sort -z)
 
           if [[ "$SIGNED_COUNT" -eq 0 ]]; then
-            echo "[sign][ERROR] No APK files found to sign." | tee -a "$SIGN_LOG" >&2
+            echo "[sign][ERROR] No APK files found." | tee -a "$SIGN_LOG" >&2
             exit 1
+          fi
+
+          SIG_DESC="Consistent user keystore (verified via \`apksigner verify\`)"
+          if [[ "$HAS_SECRETS" != "true" ]]; then
+            SIG_DESC="Ephemeral debug keystore (GitHub Secrets not configured; verified via \`apksigner verify\`. Uninstall previous build if updating fails.)"
           fi
 
           {
@@ -997,7 +1009,7 @@ jobs:
             echo "- **Build Time (UTC):** \`${BUILD_TIME_UTC}\`"
             echo "- **Commit:** \`${COMMIT_SHA}\`"
             echo "- **Run:** \`${GITHUB_RUN_ID}\` (attempt \`${GITHUB_RUN_ATTEMPT}\`)"
-            echo "- **Signature:** Verified via \`apksigner verify\`"
+            echo "- **Signature:** ${SIG_DESC}"
             echo ""
             echo "| File | Package | Version (Code) | Size | SHA-256 |"
             echo "| --- | --- | --- | --- | --- |"
@@ -1037,7 +1049,6 @@ jobs:
           done < <(find "$SIGN_WORK/out" -maxdepth 1 -type f \( -name "*.apk" -o -name "SHA256SUMS.txt" \) -print0 | sort -z)
 
           gh release create "$TAG" "${FILES[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
             --title "$TITLE" \
             --notes-file "$SIGN_WORK/out/release-notes.md" \
             --target "$GITHUB_SHA" \

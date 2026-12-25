@@ -1049,6 +1049,7 @@ jobs:
           done < <(find "$SIGN_WORK/out" -maxdepth 1 -type f \( -name "*.apk" -o -name "SHA256SUMS.txt" \) -print0 | sort -z)
 
           gh release create "$TAG" "${FILES[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
             --title "$TITLE" \
             --notes-file "$SIGN_WORK/out/release-notes.md" \
             --target "$GITHUB_SHA" \
